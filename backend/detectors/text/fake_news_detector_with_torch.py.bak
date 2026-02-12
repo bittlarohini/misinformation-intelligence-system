@@ -1,0 +1,211 @@
+import torch
+import numpy as np
+from transformers import AutoTokenizer, AutoModelForSequenceClassification
+from typing import Dict, List, Tuple
+import re
+import json
+from datetime import datetime
+
+class FakeNewsDetector:
+    def __init__(self):
+        """Initialize the fake news detector with pre-trained model"""
+        print("Loading Fake News Detection Model...")
+        self.model_name = "bert-base-uncased"
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+            self.model = AutoModelForSequenceClassification.from_pretrained(
+                self.model_name,
+                num_labels=2  # Real vs Fake
+            )
+            print("✅ Model loaded successfully!")
+        except Exception as e:
+            print(f"⚠️ Error loading model: {e}")
+            print("Using fallback rule-based detector")
+            self.tokenizer = None
+            self.model = None
+        
+    def preprocess_text(self, text: str) -> str:
+        """Clean and preprocess text"""
+        if not text:
+            return ""
+        # Remove URLs
+        text = re.sub(r'http\S+|www\S+|https\S+', '[URL]', text, flags=re.MULTILINE)
+        # Remove mentions
+        text = re.sub(r'@\w+', '[USER]', text)
+        # Remove hashtags
+        text = re.sub(r'#\w+', '[HASHTAG]', text)
+        # Remove extra spaces
+        text = re.sub(r'\s+', ' ', text).strip()
+        return text
+    
+    def extract_features(self, text: str) -> Dict:
+        """Extract linguistic features for explainability"""
+        if not text:
+            return {}
+            
+        features = {
+            'sentence_count': len(re.findall(r'[.!?]+', text)),
+            'capital_ratio': sum(1 for c in text if c.isupper()) / max(len(text), 1),
+            'exclamation_count': text.count('!'),
+            'question_count': text.count('?'),
+            'url_count': len(re.findall(r'http\S+|www\S+', text)),
+            'hashtag_count': len(re.findall(r'#\w+', text)),
+            'mention_count': len(re.findall(r'@\w+', text)),
+            'avg_word_length': np.mean([len(word) for word in text.split()]) if text.split() else 0,
+            'sentiment_score': self.get_sentiment_score(text)
+        }
+        return features
+    
+    def get_sentiment_score(self, text: str) -> float:
+        """Calculate sentiment score (simplified)"""
+        if not text:
+            return 0.5
+            
+        positive_words = ['good', 'great', 'awesome', 'amazing', 'love', 'best', 'excellent', 'perfect', 'wonderful']
+        negative_words = ['bad', 'terrible', 'awful', 'hate', 'worst', 'scam', 'fraud', 'fake', 'lies', 'cheat']
+        
+        words = text.lower().split()
+        pos_count = sum(1 for w in words if w in positive_words)
+        neg_count = sum(1 for w in words if w in negative_words)
+        
+        if pos_count + neg_count == 0:
+            return 0.5
+        return pos_count / (pos_count + neg_count)
+    
+    def rule_based_predict(self, text: str) -> Dict:
+        """Fallback rule-based prediction when model isn't available"""
+        features = self.extract_features(text)
+        
+        # Heuristic rules for fake news detection
+        fake_score = 0.0
+        
+        # Check for clickbait patterns
+        clickbait_words = ['breaking', 'urgent', 'shocking', 'you won\'t believe', 'viral', 'must watch', 
+                          '100%', 'guaranteed', 'secret', 'cure', 'miracle', 'hidden', 'scam', 'hoax', 
+                          'conspiracy', 'cover up', 'they don\'t want you to know']
+        
+        text_lower = text.lower()
+        for word in clickbait_words:
+            if word in text_lower:
+                fake_score += 0.15
+        
+        # Check for excessive punctuation
+        if features.get('exclamation_count', 0) > 3:
+            fake_score += 0.1
+        if features.get('question_count', 0) > 3:
+            fake_score += 0.1
+            
+        # Check for ALL CAPS (shouting)
+        if features.get('capital_ratio', 0) > 0.3:
+            fake_score += 0.1
+            
+        # Sentiment analysis - extreme sentiment might indicate manipulation
+        sentiment = features.get('sentiment_score', 0.5)
+        if sentiment > 0.8 or sentiment < 0.2:
+            fake_score += 0.1
+            
+        # Cap the score
+        fake_score = min(fake_score, 0.95)
+        
+        return {
+            'is_fake': fake_score > 0.5,
+            'confidence': fake_score if fake_score > 0.5 else 1 - fake_score,
+            'fake_score': fake_score,
+            'method': 'rule_based'
+        }
+    
+    def predict(self, text: str, language: str = 'en') -> Dict:
+        """
+        Predict if text contains fake news
+        """
+        if not text:
+            return {
+                'is_fake': False,
+                'confidence': 0.0,
+                'error': 'Empty text provided'
+            }
+            
+        # Preprocess
+        clean_text = self.preprocess_text(text)
+        
+        # If model is not available, use rule-based
+        if self.model is None or self.tokenizer is None:
+            result = self.rule_based_predict(clean_text)
+        else:
+            try:
+                # Tokenize
+                inputs = self.tokenizer(
+                    clean_text,
+                    return_tensors="pt",
+                    truncation=True,
+                    max_length=512,
+                    padding=True
+                )
+                
+                # Predict
+                with torch.no_grad():
+                    outputs = self.model(**inputs)
+                    probabilities = torch.softmax(outputs.logits, dim=1)
+                    fake_prob = probabilities[0][1].item()
+                    is_fake = fake_prob > 0.5
+                
+                result = {
+                    'is_fake': is_fake,
+                    'confidence': fake_prob if is_fake else 1 - fake_prob,
+                    'fake_score': fake_prob,
+                    'method': 'bert'
+                }
+            except Exception as e:
+                print(f"Error in model prediction: {e}")
+                result = self.rule_based_predict(clean_text)
+        
+        # Extract features for explainability
+        features = self.extract_features(text)
+        
+        # Find suspicious segments
+        suspicious_segments = self.find_suspicious_segments(text)
+        
+        return {
+            'is_fake': result['is_fake'],
+            'confidence': result['confidence'],
+            'fake_score': result.get('fake_score', 0.5),
+            'suspicious_segments': suspicious_segments,
+            'explanation': {
+                'method': result.get('method', 'rule_based'),
+                'linguistic_features': features
+            },
+            'features': features,
+            'timestamp': datetime.now().isoformat()
+        }
+    
+    def find_suspicious_segments(self, text: str) -> List[Dict]:
+        """Find specific suspicious parts of the text"""
+        if not text:
+            return []
+            
+        suspicious_patterns = [
+            (r'\b(breaking|urgent|shocking|you won\'t believe|viral|must watch)\b', 'Clickbait'),
+            (r'\b(100%|guaranteed|secret|cure|miracle|hidden)\b', 'Exaggeration'),
+            (r'\b(scam|hoax|conspiracy|cover.?up|they don\'t want you to know)\b', 'Conspiracy'),
+            (r'!{2,}', 'Emotional manipulation'),
+            (r'\?{2,}', 'Excessive questioning'),
+            (r'[A-Z]{5,}', 'Shouting/emphasis'),
+        ]
+        
+        segments = []
+        for pattern, reason in suspicious_patterns:
+            matches = re.finditer(pattern, text, re.IGNORECASE)
+            for match in matches:
+                segments.append({
+                    'text': match.group(),
+                    'position': match.span(),
+                    'reason': reason
+                })
+        
+        return segments[:5]  # Return top 5
+    
+    def get_timestamp(self):
+        return datetime.now().isoformat()
+
+# Singleton instance
+fake_news_detector = FakeNewsDetector()
